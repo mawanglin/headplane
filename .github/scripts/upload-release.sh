@@ -13,12 +13,14 @@ TAG="${GITHUB_REF_NAME:-}"
 # 平台自适应 API 地址
 SERVER_URL="${GITHUB_SERVER_URL:-}"
 if [ -n "$SERVER_URL" ] && [ "$SERVER_URL" != "https://github.com" ]; then
-	# Gitea 实例
+	# Gitea 实例：创建 release 和上传资产走同一个 API 域名
 	API="${GITHUB_API_URL:-${SERVER_URL}/api/v1}"
+	UPLOAD_API="$API"
 	ACCEPT="application/json"
 else
-	# GitHub
+	# GitHub：上传资产必须走独立的 uploads.github.com，api.github.com 上没有这个路径
 	API="${GITHUB_API_URL:-https://api.github.com}"
+	UPLOAD_API="https://uploads.github.com"
 	ACCEPT="application/vnd.github+json"
 fi
 REPO="${GITHUB_REPOSITORY}"
@@ -57,7 +59,7 @@ for f in "$@"; do
 	NAME=$(basename "$f")
 	echo "==> 上传 $NAME"
 	CODE=$(curl -sS -o /dev/null -w "%{http_code}" -X POST \
-		"$API/repos/$REPO/releases/$RELEASE_ID/assets?name=$NAME" \
+		"$UPLOAD_API/repos/$REPO/releases/$RELEASE_ID/assets?name=$NAME" \
 		-H "$AUTH" -H "Accept: $ACCEPT" \
 		-H "Content-Type: application/octet-stream" \
 		--data-binary "@$f" || true)

@@ -22,8 +22,18 @@ while [ $# -gt 0 ]; do
 done
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+# 宿主机架构：Go/Node/nfpm 这些构建工具要在 runner 本机上执行，必须匹配宿主 CPU，
+# 不能用 --arch/--node-arch（那是交叉编译的目标架构，产物给别的机器跑）
+case "$(uname -m)" in
+	x86_64) HOST_GO_ARCH=amd64; HOST_NODE_ARCH=x64 ;;
+	aarch64|arm64) HOST_GO_ARCH=arm64; HOST_NODE_ARCH=arm64 ;;
+	*) echo "不支持的宿主架构: $(uname -m)" >&2; exit 1 ;;
+esac
+
 NODE_VER=v24.19.0
-NODE_DIR=node-$NODE_VER-linux-$NODE_ARCH
+HOST_NODE_DIR=node-$NODE_VER-linux-$HOST_NODE_ARCH
+TARGET_NODE_DIR=node-$NODE_VER-linux-$NODE_ARCH
 GO_VER=1.25.1
 NFPM_VER=2.47.0
 [ -n "$VERSION" ] || VERSION=$(python3 -c "import json;print(json.load(open('$REPO_ROOT/package.json'))['version'])")
@@ -41,23 +51,35 @@ trap 'chmod -R u+w "$WORK" 2>/dev/null || true; rm -rf "$WORK" 2>/dev/null || tr
 B="$WORK"
 mkdir -p "$B"/tools "$B"/scripts "$B"/empty
 
-log "[1/8] 下载工具链 (Node $NODE_VER/$NODE_ARCH, Go $GO_VER/$GO_ARCH)"
+log "[1/8] 下载工具链 (宿主执行: Node/$HOST_NODE_ARCH Go/$HOST_GO_ARCH；目标运行时: Node/$NODE_ARCH)"
 # download <url> <fallback_url> <out> —— 官方源失败时回退镜像（兼容受限网络）
 download() {
 	curl -fsSL --retry 2 -o "$3" "$1" 2>/dev/null || curl -fsSL --retry 2 -o "$3" "$2"
 }
-download "https://nodejs.org/dist/$NODE_VER/$NODE_DIR.tar.xz" \
-	"https://npmmirror.com/mirrors/node/$NODE_VER/$NODE_DIR.tar.xz" \
-	"$B/tools/node.tar.xz"
-download "https://go.dev/dl/go$GO_VER.linux-$GO_ARCH.tar.gz" \
-	"https://mirrors.aliyun.com/golang/go$GO_VER.linux-$GO_ARCH.tar.gz" \
+download "https://nodejs.org/dist/$NODE_VER/$HOST_NODE_DIR.tar.xz" \
+	"https://npmmirror.com/mirrors/node/$NODE_VER/$HOST_NODE_DIR.tar.xz" \
+	"$B/tools/node-host.tar.xz"
+download "https://go.dev/dl/go$GO_VER.linux-$HOST_GO_ARCH.tar.gz" \
+	"https://mirrors.aliyun.com/golang/go$GO_VER.linux-$HOST_GO_ARCH.tar.gz" \
 	"$B/tools/go.tar.gz"
+# 目标运行时与宿主一致时（原生构建）复用同一份下载，避免重复拉取
+if [ "$NODE_ARCH" != "$HOST_NODE_ARCH" ]; then
+	download "https://nodejs.org/dist/$NODE_VER/$TARGET_NODE_DIR.tar.xz" \
+		"https://npmmirror.com/mirrors/node/$NODE_VER/$TARGET_NODE_DIR.tar.xz" \
+		"$B/tools/node-target.tar.xz"
+fi
 
 log "[2/8] 解压工具链"
-tar -xJf "$B/tools/node.tar.xz" -C "$B/tools"
+tar -xJf "$B/tools/node-host.tar.xz" -C "$B/tools"
 tar -xzf "$B/tools/go.tar.gz" -C "$B/tools"
-export PATH="$B/tools/$NODE_DIR/bin:$B/tools/go/bin:$PATH"
+if [ "$NODE_ARCH" = "$HOST_NODE_ARCH" ]; then
+	TARGET_NODE_DIR="$HOST_NODE_DIR"
+else
+	tar -xJf "$B/tools/node-target.tar.xz" -C "$B/tools"
+fi
+export PATH="$B/tools/$HOST_NODE_DIR/bin:$B/tools/go/bin:$PATH"
 export HOME="$B/home" GOCACHE="$B/gocache" GOPATH="$B/gopath" GOMODCACHE="$B/gomod"
+# GOARCH 交叉编译目标产物架构；只影响 go build 输出，Go 工具链本身仍是宿主架构可执行
 export CGO_ENABLED=0 GOARCH="$GO_ARCH"
 # 把 npm/pnpm/npx 的缓存与全局目录全部钉在临时目录，避免写入 $HOME（沙箱/受限环境会拒绝）
 export XDG_CACHE_HOME="$B/xdg-cache"
@@ -65,13 +87,15 @@ export npm_config_cache="$B/npm-cache"
 export npm_config_prefix="$B/npm-prefix"
 export npm_config_store_dir="$B/pnpm-store"
 export PATH="$B/npm-prefix/bin:$PATH"
-echo "   node: $(node --version) | go: $(go version) | GOARCH=$GO_ARCH"
+echo "   node(host): $(node --version) | go: $(go version) | target: GOARCH=$GO_ARCH node-runtime=$NODE_ARCH"
 
 log "[2.5/8] 安装 nfpm (go install, GOPROXY 自动回退 goproxy.cn)"
 # GitHub release 下载端点在中国网络/Gitea runner 常不可达，故用 Go 模块代理安装
 export GOPROXY="https://proxy.golang.org,https://goproxy.cn,direct"
 mkdir -p "$B/tools/nfpm"
-GOBIN="$B/tools/nfpm" go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v$NFPM_VER
+# nfpm 是打包阶段要在宿主机上执行的工具，必须编成宿主架构——覆盖上面导出的目标 GOARCH，
+# 否则交叉编译目标为 arm64 时会产出一个在 amd64 runner 上无法执行的 nfpm 二进制
+GOARCH="$HOST_GO_ARCH" GOBIN="$B/tools/nfpm" go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v$NFPM_VER
 echo "   nfpm: $("$B/tools/nfpm/nfpm" --version)"
 
 log "[3/8] 配置 pnpm (node-linker=hoisted)"
@@ -101,7 +125,7 @@ tail -15 "$B/build.log"
 
 log "[5/8] 精简捆绑 Node 运行时"
 mkdir -p "$B/node/bin"
-cp "$B/tools/$NODE_DIR/bin/node" "$B/node/bin/node"
+cp "$B/tools/$TARGET_NODE_DIR/bin/node" "$B/node/bin/node"
 
 log "[6/8] 组装打包目录"
 PKG="$B/pkg"
